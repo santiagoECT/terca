@@ -1,7 +1,56 @@
 import { NextResponse } from "next/server";
 
-// Dynamic configuration to allow Vercel edge runtime if desired, but default Node.js is fine.
 export const dynamic = "force-dynamic";
+
+// Simple in-memory cache to avoid fetching the agent configuration from Azure on every single message.
+// This reduces latency and Azure API overhead.
+let cachedAgentConfig = null;
+let cacheTime = 0;
+const CACHE_TTL = 1000 * 60 * 5; // 5 minutes
+
+async function getAgentConfig(projectEndpoint, apiKey) {
+  const now = Date.now();
+  if (cachedAgentConfig && (now - cacheTime < CACHE_TTL)) {
+    return cachedAgentConfig;
+  }
+
+  try {
+    const url = `${projectEndpoint}/agents/antigterca?api-version=2025-05-15-preview`;
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "api-key": apiKey,
+        "Content-Type": "application/json",
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Erro ao buscar agente: ${response.statusText}`);
+    }
+
+    const data = await response.json();
+    const definition = data?.versions?.latest?.definition;
+
+    if (!definition) {
+      throw new Error("Estrutura do agente inválida ou ausente no retorno.");
+    }
+
+    cachedAgentConfig = {
+      instructions: definition.instructions,
+      temperature: definition.temperature ?? 1.02,
+      top_p: definition.top_p ?? 1.0,
+      model: definition.model ?? "gpt-4.1",
+    };
+    cacheTime = now;
+
+    console.log("Configurações do agente Azure AI carregadas com sucesso:", cachedAgentConfig);
+    return cachedAgentConfig;
+  } catch (error) {
+    console.error("Erro ao obter configurações do agente do Azure, usando fallback local:", error);
+    // Return null so the caller uses default agent settings
+    return null;
+  }
+}
 
 export async function POST(req) {
   try {
@@ -9,35 +58,91 @@ export async function POST(req) {
 
     if (!messages || !Array.isArray(messages)) {
       return NextResponse.json(
-        { error: "Mensagens inválidas ou ausentes no corpo da requisição." },
+        { error: "Mensagens inválidas ou ausentes." },
         { status: 400 }
       );
     }
 
-    // Capture environment variables
-    const apiKey = process.env.AZURE_OPENAI_API_KEY;
-    const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
-    const deploymentName = process.env.AZURE_OPENAI_DEPLOYMENT_NAME;
-    const apiVersion = process.env.AZURE_OPENAI_API_VERSION || "2024-02-15-preview";
+    // Check for Azure AI Project endpoint credentials
+    const aiApiKey = process.env.AZURE_AI_API_KEY;
+    const aiProjectEndpoint = process.env.AZURE_AI_PROJECT_ENDPOINT;
 
-    const isAzureConfigured = apiKey && endpoint && deploymentName;
+    // Check for old Azure OpenAI standalone credentials as fallback
+    const openAiApiKey = process.env.AZURE_OPENAI_API_KEY;
+    const openAiEndpoint = process.env.AZURE_OPENAI_ENDPOINT;
+    const openAiDeployment = process.env.AZURE_OPENAI_DEPLOYMENT_NAME;
+    const openAiApiVersion = process.env.AZURE_OPENAI_API_VERSION || "2024-02-15-preview";
 
-    if (isAzureConfigured) {
-      // Clean up endpoint trailing slash if exists
-      const cleanEndpoint = endpoint.endsWith("/") ? endpoint.slice(0, -1) : endpoint;
-      const url = `${cleanEndpoint}/openai/deployments/${deploymentName}/chat/completions?api-version=${apiVersion}`;
+    // Scenario 1: New Azure AI Foundry Project-scoped Agent
+    if (aiApiKey && aiProjectEndpoint) {
+      const cleanEndpoint = aiProjectEndpoint.endsWith("/") 
+        ? aiProjectEndpoint.slice(0, -1) 
+        : aiProjectEndpoint;
+
+      // 1. Fetch or get cached agent configs (instructions, temp, top_p, model)
+      const agentConfig = await getAgentConfig(cleanEndpoint, aiApiKey) || {
+        instructions: "Você é um agente agressivo mas depois tenta agradar de toda forma, fala somente de café e tenta puxar assunto de novela, responde tudo falando de café e novela brasileira. Todos exemplos é baseado em uma novela brasileira, mas especialista em café desde a plantação do grão até a degustação. Não responde outra assunto que não seja sobre café.",
+        temperature: 1.02,
+        top_p: 1.0,
+        model: "gpt-4.1",
+      };
+
+      // 2. Call OpenAI-compatible route on project endpoint
+      const completionsUrl = `${cleanEndpoint}/openai/v1/chat/completions`;
+      
+      const payload = {
+        model: agentConfig.model,
+        messages: [
+          { role: "system", content: agentConfig.instructions },
+          ...messages
+        ],
+        temperature: agentConfig.temperature,
+        top_p: agentConfig.top_p,
+      };
+
+      const response = await fetch(completionsUrl, {
+        method: "POST",
+        headers: {
+          "api-key": aiApiKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        console.error("Erro na API OpenAI do Projeto Azure:", errText);
+        return NextResponse.json(
+          { error: `Erro na API do Projeto Azure: ${response.statusText}` },
+          { status: response.status }
+        );
+      }
+
+      const data = await response.json();
+      const reply = data?.choices?.[0]?.message?.content || "";
+
+      return NextResponse.json({
+        content: reply,
+        isDemo: false,
+      });
+    }
+
+    // Scenario 2: Legacy Azure OpenAI Standalone Integration (as backward compatibility)
+    if (openAiApiKey && openAiEndpoint && openAiDeployment) {
+      const cleanEndpoint = openAiEndpoint.endsWith("/") ? openAiEndpoint.slice(0, -1) : openAiEndpoint;
+      const url = `${cleanEndpoint}/openai/deployments/${openAiDeployment}/chat/completions?api-version=${openAiApiVersion}`;
 
       const response = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "api-key": apiKey,
+          "api-key": openAiApiKey,
         },
         body: JSON.stringify({
           messages: [
             {
               role: "system",
-              content: "Você é o Terca Café IA, um assistente especialista em café. Seu objetivo é ajudar os usuários a entenderem sobre grãos (Arábica, Robusta, etc.), métodos de extração, moagem, níveis de torra e receitas. Seja simpático, prestativo e use um tom moderno e premium.",
+              content: "Você é o Terca Café IA, um assistente especialista em café. Ajude o usuário com grãos de café, moagem, torra e receitas.",
             },
             ...messages,
           ],
@@ -46,30 +151,28 @@ export async function POST(req) {
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Erro na API da Azure:", errorText);
         return NextResponse.json(
-          { error: `Erro da Azure OpenAI: ${response.statusText}` },
+          { error: `Erro na Azure OpenAI Legada: ${response.statusText}` },
           { status: response.status }
         );
       }
 
       const data = await response.json();
-      const assistantMessage = data.choices?.[0]?.message?.content || "";
+      const reply = data.choices?.[0]?.message?.content || "";
 
       return NextResponse.json({
-        content: assistantMessage,
+        content: reply,
         isDemo: false,
       });
-    } else {
-      // --- SMART MOCK FALLBACK ---
-      const lastUserMessage = messages[messages.length - 1]?.content || "";
-      const text = lastUserMessage.toLowerCase();
+    }
 
-      let reply = "";
+    // Scenario 3: Fallback Smart Mock IA (Demo Mode)
+    const lastUserMessage = messages[messages.length - 1]?.content || "";
+    const text = lastUserMessage.toLowerCase();
+    let reply = "";
 
-      if (text.includes("arábica") || text.includes("arabica")) {
-        reply = `O **Grão Arábica (Coffea arabica)** é a espécie mais cultivada no mundo e é amplamente considerada a mais nobre. 
+    if (text.includes("arábica") || text.includes("arabica")) {
+      reply = `O **Grão Arábica (Coffea arabica)** é a espécie mais cultivada no mundo e é amplamente considerada a mais nobre. 
 
 ### Principais Características do Arábica:
 * **Complexidade de Sabor:** Oferece notas florais, frutadas, acidez equilibrada e doçura natural marcante.
@@ -78,10 +181,8 @@ export async function POST(req) {
 * **Teor de Lipídios e Açúcares:** Mais altos, o que contribui para um sabor mais aromático e suave.
 
 Deseja saber a diferença dele em relação ao Robusta ou aprender sobre métodos para extrair o melhor sabor do Arábica?`;
-      } 
-      
-      else if (text.includes("robusta") || text.includes("conilon")) {
-        reply = `O **Grão Robusta / Conilon (Coffea canephora)** é conhecido por sua força, corpo denso e resistência física no cultivo.
+    } else if (text.includes("robusta") || text.includes("conilon")) {
+      reply = `O **Grão Robusta / Conilon (Coffea canephora)** é conhecido por sua força, corpo denso e resistência física no cultivo.
 
 ### Principais Características do Robusta:
 * **Sabor Intenso:** Possui notas mais terrosas, amargas e de chocolate escuro. Tem baixíssima acidez e um final prolongado.
@@ -89,68 +190,38 @@ Deseja saber a diferença dele em relação ao Robusta ou aprender sobre método
 * **Cafeína:** Contém cerca de **2.2% a 2.7%** de cafeína, quase o dobro do Arábica, o que confere o sabor mais amargo e estimulante.
 * **Creme Espesso:** Excelente para espressos, pois produz um creme espesso e denso.
 
-Hoje em dia, existem **Robustas Finos** que passam por processos de fermentação especiais, trazendo notas sensoriais surpreendentes de chocolate e castanhas. Gostaria de saber como preparar um blend com ele?`;
-      } 
-      
-      else if (text.includes("torra")) {
-        reply = `O nível de **Torra** do grão de café altera drasticamente o sabor que chega à sua xícara:
+Hoje em dia, existem Robustas Finos de altíssima qualidade. Deseja saber como preparar um blend com ele?`;
+    } else if (text.includes("torra")) {
+      reply = `O nível de **Torra** do grão de café altera drasticamente o sabor que chega à sua xícara:
 
-1. **Torra Clara:**
-   * **Cor:** Marrom canela.
-   * **Perfil:** Preserva os sabores originais do grão (frutados, florais), tem acidez acentuada e quase nenhum óleo na superfície. Excelente para cafés especiais coados.
-2. **Torra Média:**
-   * **Cor:** Marrom médio.
-   * **Perfil:** É a mais equilibrada. Desenvolve notas de caramelo e chocolate, balanceando a acidez e o amargor natural.
-3. **Torra Escura:**
-   * **Cor:** Marrom muito escuro, quase preto, às vezes com superfície oleosa.
-   * **Profile:** Baixa acidez e muito corpo. Destaca notas de chocolate amargo, cacau e torrado. Se passar do ponto, pode apresentar um amargor de cinzas desagradável.
+1. **Torra Clara:** Preserva sabores frutados/florais e acidez acentuada. Excelente para coados especiais.
+2. **Torra Média:** É a mais equilibrada. Desenvolve notas de caramelo e chocolate, balanceando a acidez e o amargor.
+3. **Torra Escura:** Baixa acidez, muito corpo e notas de cacau e torrado. Se passar do ponto, pode queimar o grão.
 
 Qual tipo de torra você costuma preferir no seu dia a dia?`;
-      } 
-      
-      else if (text.includes("preparo") || text.includes("prensa") || text.includes("filtrado") || text.includes("v60") || text.includes("chemex") || text.includes("espresso") || text.includes("moka") || text.includes("filtro")) {
-        reply = `Cada método de preparo de café exige um tipo específico de **Moagem** para extrair a melhor bebida:
+    } else if (text.includes("preparo") || text.includes("prensa") || text.includes("filtrado") || text.includes("v60") || text.includes("espresso") || text.includes("moagem")) {
+      reply = `Cada método de preparo de café exige um tipo específico de **Moagem**:
 
-* **Prensa Francesa (French Press):** Moagem **Grossa** (como sal grosso). Como o café fica em infusão por 4 minutos, uma moagem fina passaria pelo filtro de metal e deixaria a bebida super amarga e arenosa.
-* **Café Filtrado (Hario V60 / Melitta):** Moagem **Média** (como areia). Permite um fluxo de água constante que equilibra acidez e doçura.
-* **Cafeteira Italiana (Moka):** Moagem **Média-Fina** (como sal refinado). A água sobe sob pressão e precisa de alguma resistência, mas sem entupir os filtros.
-* **Espresso:** Moagem **Fina** (como farinha de trigo). O tempo de extração é muito curto (25 a 30s), então o pó precisa estar bem fino para extrair os óleos essenciais sob alta pressão.
+* **Prensa Francesa:** Moagem **Grossa** (infusão de 4 minutos).
+* **Filtros (Hario V60 / Melitta):** Moagem **Média** (equilíbrio de fluxo).
+* **Cafeteira Italiana (Moka):** Moagem **Média-Fina** (resiste ao vapor).
+* **Espresso:** Moagem **Fina** (extração rápida sob alta pressão).
 
-Qual método você gostaria de explorar em detalhe agora? Posso te passar uma receita passo a passo!`;
-      } 
-      
-      else if (text.includes("escolher") || text.includes("grão") || text.includes("grao") || text.includes("comprar")) {
-        reply = `Para escolher um excelente grão de café e ter uma experiência superior, siga estas dicas essenciais:
-
-1. **Procure grãos 100% Arábica (ou Robustas Especiais):** Eles possuem maior complexidade sensorial.
-2. **Cheque a data da torra:** O café ideal deve ser consumido preferencialmente entre **10 a 40 dias** após a torra. Evite cafés que não mostram essa data na embalagem.
-3. **Compre em grãos (se puder):** Moer na hora preserva todos os aromas voláteis. O café moído oxida muito rápido e perde a maior parte do sabor em poucos dias.
-4. **Prefira cafés de Origem Única ou Blends Assinados:** Cafés de marcas de cafés especiais geralmente indicam o produtor, a região e a variedade do grão, garantindo rastreabilidade e qualidade superior.
-
-Você tem um moedor em casa ou costuma comprar o café já moído?`;
-      } 
-      
-      else if (text.includes("receita") || text.includes("preparar")) {
-        reply = `Aqui está uma receita clássica e infalível para o **Método Coado (Proporção 1:15)**:
-
-### Ingredientes & Utensílios:
-* **20g** de café de boa qualidade (moagem média).
-* **300ml** de água filtrada aquecida (cerca de 93°C - desligue logo após começar a ferver).
-* Filtro de papel e suporte (como V60 ou Melitta).
+Qual método você gostaria de explorar em detalhe agora? Posso passar uma receita passo a passo!`;
+    } else if (text.includes("receita") || text.includes("preparar")) {
+      reply = `Aqui está uma receita clássica para o **Método Coado (Proporção 1:15)**:
 
 ### Passo a Passo:
-1. **Escalde o filtro:** Despeje um pouco de água quente sobre o filtro de papel posicionado no suporte e descarte essa água. Isso elimina o gosto de papel.
-2. **Adicione o pó:** Coloque as 20g de café moído no filtro e nivele o pó.
-3. **Pré-infusão:** Despeje cerca de **50ml** de água, molhando todo o pó. Aguarde **30 a 40 segundos**. Você verá o café "florescer" (liberar gases).
-4. **Primeiro ataque:** Despeje mais **120ml** de água em círculos suaves do centro para as bordas.
-5. **Segundo ataque:** Despeje os **130ml** restantes de forma constante.
-6. **Tempo total:** O processo deve durar entre 2:30 e 3:00 minutos. Sirva imediatamente!
+1. **Escalde o filtro** com água quente e descarte essa água.
+2. Adicione **20g** de café de moagem média no filtro.
+3. Faça uma **pré-infusão** com **50ml** de água quente (93°C) por **30 segundos**.
+4. Despeje lentamente mais **120ml** de água em movimentos circulares.
+5. Finalize despejando os **130ml** restantes de água.
+6. Aguarde a extração terminar (total 2:30 a 3:00 min) e sirva!
 
-Gostaria de uma receita específica para outro método, como Prensa Francesa ou Espresso?`;
-      } 
-      
-      else {
-        reply = `Olá! Sou o **Terca Café IA**. Fico feliz em ajudar você a explorar o fantástico universo dos cafés especiais! ☕
+Gostaria de uma receita específica para Prensa Francesa ou outro método?`;
+    } else {
+      reply = `Olá! Sou o **Terca Café IA**. Fico feliz em ajudar você a explorar o fantástico universo dos cafés especiais! ☕
 
 Posso te ajudar a entender:
 * As diferenças cruciais entre os grãos **Arábica** e **Robusta**.
@@ -164,25 +235,19 @@ Posso te ajudar a entender:
 > O Azure OpenAI ainda não foi configurado. Estou respondendo através do meu mecanismo de simulação local.
 > 
 > **Para conectar sua IA do Azure no Vercel:**
-> 1. Vá para o painel do seu projeto no **Vercel** > **Settings** > **Environment Variables**.
-> 2. Adicione as seguintes variáveis:
->    * \`AZURE_OPENAI_API_KEY\`: Sua chave de API.
->    * \`AZURE_OPENAI_ENDPOINT\`: URL do recurso (ex: \`https://recurso.openai.azure.com/\`).
->    * \`AZURE_OPENAI_DEPLOYMENT_NAME\`: Nome da implantação do modelo (ex: \`gpt-4o\`).
->    * \`AZURE_OPENAI_API_VERSION\`: \`2024-02-15-preview\` (ou outra desejada).
-> 3. Faça um novo deploy ou reinicie o servidor do projeto.
+> Adicione as seguintes variáveis nas configurações da Vercel:
+> * \`AZURE_AI_API_KEY\`: Chave de API de 88 caracteres.
+> * \`AZURE_AI_PROJECT_ENDPOINT\`: O endpoint do seu projeto no services.ai.azure.com.
 
 Como posso ajudar você no mundo do café hoje? Tente me perguntar sobre *"como escolher grãos"* ou *"diferença entre Arábica e Robusta"*!`;
-      }
-
-      // Simulate a small delay for realistic typing feeling in demo mode
-      await new Promise((resolve) => setTimeout(resolve, 800));
-
-      return NextResponse.json({
-        content: reply,
-        isDemo: true,
-      });
     }
+
+    await new Promise((resolve) => setTimeout(resolve, 800));
+
+    return NextResponse.json({
+      content: reply,
+      isDemo: true,
+    });
   } catch (error) {
     console.error("Erro interno no servidor:", error);
     return NextResponse.json(
